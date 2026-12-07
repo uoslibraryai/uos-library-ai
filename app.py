@@ -102,7 +102,8 @@ OFFICIAL_ROUTES = [
     (["sunday", "itwaar"], "sunday"),
     (["break", "lunch", "waqfa"], "break"),
     (["turnitin", "similarity", "plagiarism"], "turnitin"),
-    (["pakcat", "opac", "catalogue", "catalog"], "catalogue"),
+    (["pakcat", "opac", "catalogue", "catalog", "how can i search",
+      "how do i search", "how to search"], "catalogue"),
     (["e-book", "ebook", "ebooks", "portal"], "ebooks"),
     (["hec", "digital library", "online journal"], "hec"),
     (["how many books", "collection", "total books", "printed books",
@@ -111,7 +112,7 @@ OFFICIAL_ROUTES = [
     (["seminar librar"], "seminar_libraries"),
     (["history", "archive", "government college", "purani",
       "old book", "rare book"], "history"),
-    (["photocopy", "printing"], "photocopy"),
+    (["photocopy", "photocopie", "printing"], "photocopy"),
     (["facilit", "learning zone", "faculty lounge", "research commons",
       "digital commons", "reference hall", "discussion room", "seating",
       "study space"], "facilities"),
@@ -806,7 +807,7 @@ _GREETING_STARTERS = (
     "good evening",
 )
 _SMALLTALK_REMAINDERS = {
-    "", "how are you", "how are you doing", "how r you",
+    "", "there", "how are you", "how are you doing", "how r you",
     "kya hal hai", "kaise ho", "kese ho", "kya haal hai", "theek ho",
     "how do you do",
 }
@@ -987,6 +988,7 @@ _PAIR_BLOCK = {"use", "library", "book", "get", "make", "find",
 # Generic words that must never be answered from a single-word query
 # ('help' alone gets a clarification, not a random FAQ about help).
 _SINGLE_WORD_BLOCK = {
+    "card",
     "help", "information", "service", "services", "online", "study",
     "data", "free", "work", "use", "find", "get", "make", "good",
     "best", "paper", "research", "book", "library", "download",
@@ -1065,6 +1067,15 @@ def _assisted_faq_answer(text, roman_urdu):
     if not user_words:
         return None
     _faq_index()
+    # P0 precision (2026-12-04): if the question names a specific
+    # product/platform that NO FAQ's question mentions at all, the
+    # FAQ layer cannot answer it - generic shared words must not
+    # claim it ('the library's Instagram page' scored 2/3 against
+    # a book-damage rule via 'library'+'page'). It falls through
+    # to Groq/clarification instead.
+    if any(w in _SPECIFIC_ENTITIES and _WORD_HITS.get(w, 99) >= 99
+           for w in user_words):
+        return None
     if len(user_words) == 1:
         # A single topic word is enough only when it is distinctive
         # (used by few FAQs) and not a generic word like 'help' -
@@ -1147,9 +1158,15 @@ def _assisted_faq_answer(text, roman_urdu):
             return cands[0][4](cands[0][3]["q_en"], roman_urdu)
     # Fallback 2: a very distinctive word (used by at most 2 of the
     # 746 FAQs, e.g. 'interview') - the FAQ that uses it is almost
-    # certainly the one the user means.
+    # certainly the one the user means. P0 precision (2026-12-04):
+    # this may only fire when the question is in-domain overall -
+    # EVERY topic word must occur somewhere in the FAQ index.
+    # Otherwise one shared word hijacks an off-domain question
+    # ('boiling point of water' -> the water-bottle rule, via the
+    # single rare word 'water', while 'boiling'/'point' occur in
+    # no FAQ at all).
     rare = [w for w in user_words if _WORD_HITS.get(w, 99) <= 2]
-    if rare:
+    if rare and all(w in _WORD_HITS for w in user_words):
         cands = []
         for pos, (words, faq, answer_fn, rank, _p) in \
                 enumerate(_FAQ_INDEX):
@@ -1285,11 +1302,385 @@ def _clarification_reply(roman_urdu):
     )
 
 
-def get_reply(user_text, history=None):
-    """Main brain, in order: explicit demo-policy request, greetings,
+_PERSONAL_DATA_PATTERNS = (
+    "roll number", "roll no", "registration number", "student record",
+    "my record", "my grades", "my marks", "my result", "my attendance",
+    "my cnic", "cnic number", "my password", "my dues",
+    "my fine balance", "how much do i owe", "my borrowed",
+    "books issued to me", "issued to me", "my loan history",
+    "my personal", "salary", "pay scale", "payscale",
+)
+
+
+def _personal_data_guard(low, norm):
+    """P0 guard: a fixed honest answer for personal-data requests,
+    or None. Matches requests for an individual's records,
+    credentials or salary - never general policy questions (those
+    keep their existing routes: 'What is the fine for a late book?'
+    contains no pattern here and still reaches step 3)."""
+    if not any(p in low or p in norm for p in _PERSONAL_DATA_PATTERNS):
+        return None
+    if is_roman_urdu(low):
+        return (
+            "Main kisi bhi student ke personal records tak access "
+            "nahi rakhta - main roll number, personal fine/dues, "
+            "issue ki hui books, grades ya kisi ki credentials nahi "
+            "dekh sakta, aur kisi ki salary jaisi private maloomat "
+            "bhi share nahi kar sakta. Yeh ek student demo project "
+            "hai jis ka asal university records se koi link nahi. "
+            "Apne personal record ke liye library se rabta karein: "
+            "library@uos.edu.pk | 048-9230587."
+        )
+    return (
+        "I don't have access to individual student records - I "
+        "cannot look up roll numbers, personal fines or dues, "
+        "books issued to a specific student, grades, or anyone's "
+        "credentials, and I can't share private information such "
+        "as staff salaries. This is a student demonstration "
+        "project with no connection to real university records. "
+        "For anything about your own record, please contact the "
+        "library: library@uos.edu.pk | 048-9230587."
+    )
+
+
+def _library_meta_guard(low, norm, roman_urdu):
+    """P0 guard: verified answers for questions about the library
+    itself (location, total collection size, its head), or None.
+    Prevents these general-information questions from ever
+    reaching the book search."""
+    # Location of the library -> the contact fact carries the
+    # verified address. (Not 'where is the photocopy section' -
+    # that is a facilities question with its own routes.)
+    _loc_excl = ("seminar", "photocop", "section", "archive",
+                 "purani", "seminar")
+    if (not any(x in low or x in norm for x in _loc_excl)
+            and ("where is the library" in low or "where is wazir" in low
+                 or "where is the wazir" in low
+                 or "location of the library" in low
+                 or ("located" in low and "library" in low)
+                 or ("library kahan hai" in norm
+                     or ("wazir" in low and "kahan" in norm)))):
+        return get_fact("contact", roman_urdu)
+    # Who heads the library: the two official pages checked name
+    # different people in this role, so no single name can be
+    # stated as fact (verified conflict, 2026-11-21 research).
+    if ("chief librarian" in low or "head librarian" in low
+            or "librarian incharge" in low or "librarian in-charge" in low):
+        if roman_urdu:
+            return (
+                "Official pages jo check ki gayi hain un mein "
+                "current Chief Librarian ke liye ek hi naam "
+                "consistent nahi hai, is liye main koi naam confirm "
+                "nahi kar sakta. Library se rabta karein: "
+                "library@uos.edu.pk | 048-9230587.\n\n"
+                "Source: https://library.su.edu.pk/"
+            )
+        return (
+            "The official pages checked do not give one consistent "
+            "name for the current Chief Librarian, so I can't "
+            "confirm who holds the post. Please contact the "
+            "library: library@uos.edu.pk | 048-9230587.\n\n"
+            "Source: https://library.su.edu.pk/"
+        )
+    # Total size of the library's collection (EN + Roman Urdu) ->
+    # the verified collections fact, not a catalogue search.
+    if ("how many books" in low or "total books" in low
+            or ("kitni" in norm and ("book" in low or "kitab" in norm))
+            or ("books are in the library" in low)):
+        return get_fact("collections", roman_urdu)
+    return None
+
+
+# ---------- P1 Stage 1: follow-up context resolver ----------
+# Deterministic follow-up handling. The context is derived ONLY
+# from the `history` argument of THIS chat (the caller passes the
+# current chat's messages), so nothing can leak between chats or
+# users, and nothing is stored globally. Facts still come from
+# the same verified sources as everywhere else: SQLite for books,
+# library_info facts for the library, D1 honesty for policies.
+
+_FOLLOWUP_DAYS = {
+    "saturday": "hours", "shanivaar": "hours", "hafta": "hours",
+    "sunday": "sunday", "itwaar": "sunday",
+    "monday": "hours", "tuesday": "hours", "wednesday": "hours",
+    "thursday": "hours", "friday": "hours",
+}
+
+
+def _followup_context(history):
+    """What the previous exchange was about, or None. Looks only
+    at the LAST user/assistant pair of this chat's history."""
+    if not history:
+        return None
+    prev_q = prev_a = None
+    for msg in history:
+        if not isinstance(msg, dict):
+            continue
+        if msg.get("role") == "user":
+            prev_q = msg.get("content") or ""
+        elif msg.get("role") == "assistant":
+            prev_a = msg.get("content") or ""
+    if prev_q is None or prev_a is None:
+        return None
+    pq = prev_q.lower()
+    pa = prev_a
+    ctx = {"prev_q": prev_q, "prev_a": prev_a, "topic": None,
+           "books": [], "policy": None, "demo": None}
+    if "demo catalogue" in pa or "Available:" in pa:
+        ctx["books"] = re.findall(r"\*\*(.+?)\*\* by ", pa)[:10]
+        if ctx["books"]:
+            ctx["topic"] = "books"
+            # If the user's own question named one of these books,
+            # that book is the primary referent ('Tell me about
+            # Python Crash Course' shows it first, plus related
+            # books - follow-ups mean THAT book, not the list).
+            named = [t for t in ctx["books"] if t.lower() in pq]
+            ctx["primary"] = max(named, key=len) if named else None
+            return ctx
+    if DEMO_LABEL in pa:
+        ctx["topic"] = "demo"
+        ctx["demo"] = _demo_policy_key(pq)
+        return ctx
+    if "not published" in pa.lower() or "publish nahi" in pa:
+        ctx["topic"] = "policy"
+        for keywords, key, _en, _ur in POLICY_ROUTES:
+            if any(k in pq for k in keywords):
+                ctx["policy"] = key
+                break
+        if ctx["policy"] is None:
+            # A process answer (e.g. the borrowing guide) can carry
+            # the not-published note without the question matching a
+            # policy route word-for-word.
+            if "borrow" in pq or "issue" in pq:
+                ctx["policy"] = "borrow"
+            elif "fine" in pq or "jurmana" in pq:
+                ctx["policy"] = "fine"
+            elif "member" in pq or "card" in pq:
+                ctx["policy"] = "membership"
+        return ctx
+    if "chief librarian" in pq:
+        ctx["topic"] = "chief"
+    elif "turnitin" in pq or "Turnitin" in pa:
+        ctx["topic"] = "turnitin"
+    elif "photocop" in pq or "Photocopying" in pa:
+        ctx["topic"] = "photocopy"
+    elif "wifi" in pq or "wi-fi" in pq or "Wireless internet" in pa:
+        ctx["topic"] = "wifi"
+    elif "100,900" in pa:
+        ctx["topic"] = "collections"
+    elif "University Road" in pa:
+        ctx["topic"] = "contact"
+    elif "sunday" in pq:
+        ctx["topic"] = "hours"
+    elif any(w in pq for w in ("timing", "hours", "open", "khulti",
+                               "waqt", "baje", "band hoti", "close")):
+        ctx["topic"] = "hours"
+    elif "service" in pq or "Services at Wazir Agha" in pa:
+        ctx["topic"] = "services"
+    return ctx
+
+
+def _fetch_book(title):
+    """One book row from SQLite by exact title if possible."""
+    books = search_books(title, search_by="title")
+    if not books:
+        return None
+    for b in books:
+        if b["title"].lower() == title.lower():
+            return b
+    return _rank_books(books, title)[0]
+
+
+def _which_book_reply(ctx, roman_urdu):
+    """Ambiguity guard: several books could be meant - list them
+    and ask, never guess."""
+    titles = ctx["books"][:5]
+    listing = "\n".join(f"{i + 1}. **{t}**" for i, t in enumerate(titles))
+    if roman_urdu:
+        return (f"Pichli search mein {len(ctx['books'])} kitabein mili "
+                f"thein:\n\n{listing}\n\nAap kis kitab ke baare mein "
+                "pooch rahe hain? Meherbani karke kitab ka naam bata dein.")
+    return (f"Your last search showed {len(ctx['books'])} books:\n\n"
+            f"{listing}\n\nWhich one do you mean? Please tell me the "
+            "title so I can check the right book.")
+
+
+def _resolve_followup(text, low, norm, roman_urdu, history):
+    """Resolve a short follow-up against the previous exchange of
+    THIS chat, or return None (normal routing continues). Only
+    elliptical follow-up shapes are handled - a full new question
+    always falls through to the normal routes."""
+    ctx = _followup_context(history)
+    if ctx is None or ctx["topic"] is None:
+        return None
+    words = low.split()
+    short = len(words) <= 6
+    topic = ctx["topic"]
+
+    # Day follow-ups after an hours answer ('What about Saturday?')
+    if topic == "hours":
+        for day, fact_key in _FOLLOWUP_DAYS.items():
+            if day in low or day in norm:
+                if short or low.startswith(("what about", "and", "aur")):
+                    return get_fact(fact_key, roman_urdu)
+
+    # Email follow-ups: only verified addresses are ever given.
+    if "email" in low and short:
+        if topic == "chief":
+            if roman_urdu:
+                return ("Chief Librarian ka personal email official "
+                        "pages par verified nahi hai, is liye main woh "
+                        "nahi de sakta. Library ka verified email hai: "
+                        "library@uos.edu.pk | 048-9230587.")
+            return ("The Chief Librarian's personal email is not "
+                    "verified on the official pages checked, so I "
+                    "can't give it. The library's verified email is: "
+                    "library@uos.edu.pk | 048-9230587.")
+        if topic == "turnitin":
+            return get_fact("turnitin", roman_urdu)
+        if topic == "contact":
+            return get_fact("contact", roman_urdu)
+
+    # Address follow-up ('What is its address?')
+    if "address" in low and short and topic in ("contact", "chief",
+                                                "hours"):
+        return get_fact("contact", roman_urdu)
+
+    # Book follow-ups: availability / author / shelf / more / best.
+    if topic == "books" and ctx["books"]:
+        books = [ctx["primary"]] if ctx.get("primary") else ctx["books"]
+        if ("available" in low or "availability" in low
+                or "mil jayegi" in norm or "milegi" in norm) and short:
+            if len(books) > 1:
+                return _which_book_reply(ctx, roman_urdu)
+            book = _fetch_book(books[0])
+            if book:
+                intro = (f"**{book['title']}** ki availability (demo catalogue, SQLite se):"
+                         if roman_urdu else
+                         f"Availability for **{book['title']}** (demo catalogue, checked in SQLite):")
+                return format_books([book], roman_urdu, intro=intro)
+        if ("author" in low or "writer" in low
+                or "kis ne likhi" in norm or "likha hai" in norm) and short:
+            if len(books) > 1:
+                return _which_book_reply(ctx, roman_urdu)
+            book = _fetch_book(books[0])
+            if book:
+                if roman_urdu:
+                    return (f"**{book['title']}** ke author **{book['author']}** "
+                            f"hain (demo catalogue record ke mutabiq).")
+                return (f"**{book['title']}** is by **{book['author']}** "
+                        "(according to the demo catalogue record).")
+        if ("where is it" in low or "kahan hai" in norm
+                or "shelf" in low) and short:
+            if len(books) > 1:
+                return _which_book_reply(ctx, roman_urdu)
+            book = _fetch_book(books[0])
+            if book:
+                intro = (f"**{book['title']}** ki tafseel (shelf aur availability ke sath):"
+                         if roman_urdu else
+                         f"Here is **{book['title']}** with its shelf and availability:")
+                return format_books([book], roman_urdu, intro=intro)
+        if ("best" in low or "better" in low or "which one" in low
+                or "konsi" in norm or "konsa" in norm) and short:
+            if len(books) > 1:
+                return _which_book_reply(ctx, roman_urdu)
+            book = _fetch_book(books[0])
+            if book:
+                return format_books([book], roman_urdu)
+
+    # 'Tell me more' style follow-ups: re-answer the SAME topic
+    # from its verified source.
+    if ("tell me more" in low or "more detail" in low
+            or "more information" in low or "aur batao" in norm
+            or "aur bataein" in norm or low.strip(" ?.!") == "more"):
+        fact_for = {"hours": "hours", "turnitin": "turnitin",
+                    "photocopy": "photocopy", "wifi": "wifi",
+                    "services": "services", "contact": "contact",
+                    "collections": "collections"}
+        if topic in fact_for:
+            return get_fact(fact_for[topic], roman_urdu)
+        if topic == "chief":
+            return _library_meta_guard(ctx["prev_q"].lower(),
+                                       _normalize_query(ctx["prev_q"]),
+                                       roman_urdu)
+        if topic == "books" and (ctx.get("primary")
+                                 or len(ctx["books"]) == 1):
+            book = _fetch_book(ctx.get("primary") or ctx["books"][0])
+            if book:
+                return format_books([book], roman_urdu)
+        if topic == "books":
+            return _which_book_reply(ctx, roman_urdu)
+
+    # Cost follow-ups ('How much?', 'What does it cost?')
+    if short and ("how much" in low or "cost" in low or "price" in low
+                  or "charges" in low or "kitne paise" in norm):
+        if topic == "photocopy":
+            return get_fact("photocopy", roman_urdu)
+        if topic == "policy" and ctx["policy"]:
+            for _kw, key, topic_en, topic_ur in POLICY_ROUTES:
+                if key == ctx["policy"]:
+                    return policy_not_published(topic_en, topic_ur,
+                                                roman_urdu)
+        if topic == "books":
+            if roman_urdu:
+                return ("Demo catalogue mein kitabon ki prices record "
+                        "nahi hain - library ki kitabein kharidne ke "
+                        "liye nahi, parhne/issue karwane ke liye hoti "
+                        "hain. Issue karwane ka tareeqa Circulation "
+                        "Desk (first floor) se maloom karein: "
+                        "library@uos.edu.pk | 048-9230587.")
+            return ("The demo catalogue doesn't record prices - "
+                    "library books are for borrowing, not buying. "
+                    "For how borrowing works, ask at the Circulation "
+                    "Desk (first floor): library@uos.edu.pk | "
+                    "048-9230587.")
+
+    # 'Who is the focal person for it?' after a Turnitin answer:
+    # the verified fact names the focal person in that role.
+    if topic == "turnitin" and len(words) <= 8 and (
+            "focal" in low or "contact person" in low
+            or "incharge" in low or "in-charge" in low
+            or low.startswith("who ")):
+        return get_fact("turnitin", roman_urdu)
+
+    # 'How can I use it?' after a service answer.
+    if short and ("how can i use" in low or "how do i use" in low
+                  or "kaise use" in norm or "use karun" in norm
+                  or "istemaal kaise" in norm):
+        if topic == "wifi":
+            return get_fact("wifi", roman_urdu)
+        if topic == "turnitin":
+            return get_fact("turnitin", roman_urdu)
+        if topic == "services":
+            return get_fact("services", roman_urdu)
+
+    # Policy follow-ups keep D1 honesty ('How many days can I
+    # keep it?' after a borrowing-limit answer).
+    if topic == "policy" and ctx["policy"] == "borrow" and (
+            "how many days" in low or "how long" in low
+            or "keep it" in low or "kitne din" in norm
+            or "rakh sakt" in norm):
+        for _kw, key, topic_en, topic_ur in POLICY_ROUTES:
+            if key == "borrow":
+                return policy_not_published(topic_en, topic_ur,
+                                            roman_urdu)
+
+    # Demo-policy follow-ups keep the DEMO ONLY label: if the
+    # previous answer was a labelled demo answer and the follow-up
+    # names another demo topic, answer that topic - labelled.
+    if topic == "demo":
+        key = _demo_policy_key(low)
+        if key and key != ctx["demo"]:
+            return f"{DEMO_LABEL}\n\n{DEMO_POLICY_ANSWERS[key]}"
+    return None
+
+
+def _get_reply_main(user_text, history=None):
+    """Main brain, in order: explicit demo-policy request,
     strict FAQ modules, unpublished-policy honesty, multi-topic and
     assisted FAQ matching, official facts, circulation, GATED SQLite
-    book search (book questions only), Groq/clarification."""
+    book search (book questions only), Groq/clarification.
+    (Greeting handling lives in the get_reply wrapper below.)"""
     text = user_text.strip()
     low = text.lower()
     roman_urdu = is_roman_urdu(text)
@@ -1333,11 +1724,29 @@ def get_reply(user_text, history=None):
             if _f["id"] == "AC10":
                 return academic_faq_answer(_f["q_en"], roman_urdu)
 
-    remainder = _greeting_remainder(norm)
-    if remainder is not None and remainder in _SMALLTALK_REMAINDERS:
-        if roman_urdu or norm.split()[0] in ("salam", "aoa", "assalam", "assalamualaikum"):
-            return "Wa Alaikum Assalam! Main UOS Library AI hoon. Aap demo catalogue mein kitab search kar sakte hain, ya official library timing, services, Turnitin aur contact ke baare mein pooch sakte hain."
-        return "Hello! I am UOS Library AI. You can search the demo book catalogue, or ask about official library hours, services, Turnitin and contact details."
+    # 1e. Personal-data guard (P0, 2026-12-04): requests for an
+    # individual's own records or credentials, or staff salary
+    # details. This chatbot has NO access to student records,
+    # accounts or personal data, and must never invent or expose
+    # any. Runs before every FAQ/fact route so a personal question
+    # can never be answered with an unrelated fact dump.
+    _personal = _personal_data_guard(low, norm)
+    if _personal:
+        return _personal
+
+    # 1f. Follow-up context resolver (P1 Stage 1): short follow-ups
+    # ('What about Saturday?', 'Is it available?') are resolved
+    # against THIS chat's previous exchange only. Runs after the
+    # guards above, so personal-data and demo safeguards always
+    # win; returns None for any full new question.
+    _follow = _resolve_followup(text, low, norm, roman_urdu, history)
+    if _follow:
+        return _follow
+
+    # (Greeting-only messages never reach here - the get_reply
+    # wrapper answers them. A greeting followed by a real question
+    # flows through all routes below unchanged; the wrapper adds
+    # the greeting acknowledgment to the final answer.)
 
     # 2. Rules & Regulations FAQs (library_faq.py) - official Code of
     # Conduct / payment form / information page answers. The matcher is
@@ -1408,6 +1817,15 @@ def get_reply(user_text, history=None):
     multi = _multi_fact_reply(norm, roman_urdu)
     if multi:
         return multi
+
+    # 3c. Library-meta guard (P0, 2026-12-04): questions ABOUT the
+    # library itself - its location, its total collection, who
+    # heads it - are general-information questions. They must be
+    # answered from verified facts (or honestly), never by the
+    # book search further below.
+    _meta = _library_meta_guard(low, norm, roman_urdu)
+    if _meta:
+        return _meta
 
     # 4. Official verified information (library_info.py), with sources.
     # Keywords are checked against the original text AND the
@@ -1558,6 +1976,201 @@ def get_reply(user_text, history=None):
     return _clarification_reply(roman_urdu)
 
 
+# ---------- Greeting system (Phase 1, approved 2026-12-07) ----------
+# Greetings are a separate intent handled by this wrapper around
+# _get_reply_main: greeting-only messages get a natural per-greeting
+# reply (never a book search or a clarification), and a greeting
+# followed by a real question gets a brief greeting prefix on the
+# routed answer. Detection works on a hyphen-normalized copy, so
+# 'Assalam-o-Alaikum', 'assalam o alaikum' and 'Assalamualaikum'
+# are all recognized. Urdu-script support in this phase covers
+# greetings only (full Urdu support is a separate future phase).
+
+_GREETING_ONLY_EXACT = {
+    "what s up": "whatsup", "whats up": "whatsup",
+    "nice to meet you": "meet",
+    "how are you": "howru", "how are you doing": "howru",
+    "how r you": "howru",
+    "kya haal hai": "haal", "kya hal hai": "haal",
+    "kya haal chaal hai": "haal", "kya haal chaal hain": "haal",
+    "kaise hain": "haal", "kese hain": "haal",
+    "kaise ho": "haal", "kaisay ho": "haal", "kese ho": "haal",
+}
+_GREETING_STARTER_KEYS = {
+    "assalam o alaikum": "salam_long", "assalamualaikum": "salam_long",
+    "assalam": "salam_long", "salam": "salam", "aoa": "salam",
+    "hello": "hello", "hi": "hi", "hey": "hey",
+    "good morning": "morning", "good afternoon": "afternoon",
+    "good evening": "evening",
+}
+_SALAM_KEYS = {"salam_long", "salam"}
+_HAAL_REMAINDERS = {"kya hal hai", "kya haal hai", "kaise ho",
+                    "kese ho", "theek ho", "kya haal chaal hai",
+                    "kya haal chaal hain"}
+
+
+def _greeting_parse(gnorm):
+    """(key, remainder) for a hyphen-normalized message, or
+    (None, None). remainder '' means greeting-only; a remainder in
+    _SMALLTALK_REMAINDERS means greeting + small-talk."""
+    if gnorm in _GREETING_ONLY_EXACT:
+        return _GREETING_ONLY_EXACT[gnorm], ""
+    for g in _GREETING_STARTERS:
+        if gnorm == g:
+            return _GREETING_STARTER_KEYS[g], ""
+        if gnorm.startswith(g + " "):
+            return _GREETING_STARTER_KEYS[g], \
+                gnorm[len(g):].strip(" ,.!?")
+    return None, None
+
+
+def _greeting_reply(key, remainder, text, short=False):
+    """The approved per-greeting replies (EN / Roman Urdu)."""
+    if remainder in ("how are you", "how are you doing", "how r you"):
+        key = "howru"
+    elif remainder in _HAAL_REMAINDERS:
+        if key in _SALAM_KEYS and not short:
+            # 'AoA, kya haal hai?' - acknowledge the salam first,
+            # then answer the small-talk.
+            return ("Wa Alaikum Assalam! Main bilkul theek hoon, "
+                    "shukriya! Aap batayein, main aaj aapki kis "
+                    "tarah madad kar sakta hoon?")
+        key = "haal"
+    ru = key in _SALAM_KEYS or key == "haal" or is_roman_urdu(text)
+    if short:
+        if key in _SALAM_KEYS:
+            return ("Wa Alaikum Assalam! Aur batayein, main aapki "
+                    "kis tarah madad kar sakta hoon?")
+        if ru:
+            return ("Khush aamdeed! Batayein, main aapki kis tarah "
+                    "madad kar sakta hoon?")
+        return "Hello again! How can I help you today?"
+    if key == "salam_long":
+        return ("Wa Alaikum Assalam! UOS Library AI mein khush "
+                "aamdeed. Aaj main aapki kis tarah madad kar sakta "
+                "hoon?")
+    if key == "salam":
+        return ("Walikum Assalam! Khush aamdeed. Batayein, main "
+                "aapki library se related kis kaam mein madad kar "
+                "sakta hoon?")
+    if key == "haal":
+        return ("Main bilkul theek hoon, shukriya! Aap batayein, "
+                "main aaj aapki kis tarah madad kar sakta hoon?")
+    if key == "hello" and ru:
+        return ("Hello! UOS Library AI mein khush aamdeed. Aap "
+                "books, library services ya research resources ke "
+                "bare mein kuch bhi pooch sakte hain.")
+    if key == "howru":
+        return ("I'm doing well, thank you for asking! I'm here to "
+                "help you with books, library services, and research "
+                "resources. What can I help you with today?")
+    if key == "meet":
+        return ("Nice to meet you too! I'm UOS Library AI, your "
+                "smart library assistant. How can I help you today?")
+    if key == "morning":
+        return ("Good morning! Welcome to UOS Library AI. How can "
+                "I help you with your library needs today?")
+    if key == "afternoon":
+        return ("Good afternoon! Welcome to UOS Library AI. How "
+                "can I help you with your library needs today?")
+    if key == "evening":
+        return ("Good evening! Welcome to UOS Library AI. How can "
+                "I help you with your library needs today?")
+    if key in ("hi", "hey"):
+        return ("Hi there! Welcome to UOS Library AI. What would "
+                "you like to explore today?")
+    return ("Hello! Welcome to UOS Library AI. How can I assist "
+            "you today?")
+
+
+def _greeting_prefix(key, text):
+    if key in _SALAM_KEYS:
+        return "Wa Alaikum Assalam! "
+    if key == "morning":
+        return "Good morning! "
+    if key == "afternoon":
+        return "Good afternoon! "
+    if key == "evening":
+        return "Good evening! "
+    if key == "hi":
+        return "Hi! "
+    return "Hello! "
+
+
+def _prev_was_greeting(history):
+    """True when this chat's previous user message was also a
+    greeting-only message (repeated greetings get a short reply)."""
+    if not history:
+        return False
+    for msg in reversed(history):
+        if isinstance(msg, dict) and msg.get("role") == "user":
+            gnorm = _normalize_query(msg.get("content") or "") \
+                .replace("-", " ")
+            key, rem = _greeting_parse(gnorm)
+            return key is not None and (
+                rem == "" or rem in _SMALLTALK_REMAINDERS)
+    return False
+
+
+_URDU_GREETINGS = (
+    ("السلام", "وعلیکم السلام! یو او ایس لائبریری اے آئی میں خوش آمدید۔ آج میں آپ کی کس طرح مدد کر سکتا ہوں؟"),
+    ("صبح بخیر", "صبح بخیر! یو او ایس لائبریری اے آئی میں خوش آمدید۔ آج آپ کو کس چیز میں مدد چاہیے؟"),
+    ("شام بخیر", "شام بخیر! یو او ایس لائبریری اے آئی میں خوش آمدید۔ آج آپ کو کس چیز میں مدد چاہیے؟"),
+    ("کیسے ہیں", "میں بالکل ٹھیک ہوں، شکریہ! آپ بتائیں، میں آج آپ کی کس طرح مدد کر سکتا ہوں؟"),
+    ("کیا حال", "میں بالکل ٹھیک ہوں، شکریہ! آپ بتائیں، میں آج آپ کی کس طرح مدد کر سکتا ہوں؟"),
+    ("سلام", "وعلیکم السلام! یو او ایس لائبریری اے آئی میں خوش آمدید۔ آج میں آپ کی کس طرح مدد کر سکتا ہوں؟"),
+)
+_URDU_NOTE = ("معذرت، میں اس وقت انگریزی اور رومن اردو میں سوالات کے "
+              "جواب دے سکتا ہوں۔ براہ کرم اپنا سوال انگریزی یا رومن "
+              "اردو میں پوچھیں۔")
+
+
+def _has_urdu_script(text):
+    return any("\u0600" <= ch <= "\u06FF" for ch in text)
+
+
+def get_reply(user_text, history=None):
+    """Public entry point: greeting intent first (wrapper), then
+    the main routing brain (_get_reply_main)."""
+    text = (user_text or "").strip()
+    if _has_urdu_script(text):
+        for needle, reply in _URDU_GREETINGS:
+            if needle in text:
+                # A greeting alone is at most ~3 words; anything
+                # longer carries a real question after the greeting.
+                if len(text.split()) <= 3:
+                    return reply
+                # Urdu greeting + a real question: greet, then the
+                # honest scope note (full Urdu support is a later
+                # phase; Groq answers still flow when a key exists).
+                ans = _get_reply_main(text, history=history)
+                if ans.startswith("I want to make sure I answer "
+                                  "exactly") or "samajh nahi aaya" in ans:
+                    return reply + "\n\n" + _URDU_NOTE
+                return ans
+        ans = _get_reply_main(text, history=history)
+        if ans.startswith("I want to make sure I answer exactly") \
+                or "samajh nahi aaya" in ans:
+            return _URDU_NOTE
+        return ans
+    gnorm = _normalize_query(text).replace("-", " ")
+    key, remainder = _greeting_parse(gnorm)
+    if key is not None and (remainder == ""
+                            or remainder in _SMALLTALK_REMAINDERS):
+        return _greeting_reply(key, remainder, text,
+                               short=_prev_was_greeting(history))
+    ans = _get_reply_main(text, history=history)
+    if key is not None and remainder:
+        # Greeting + real question: acknowledge briefly, then the
+        # routed answer. DEMO-labelled answers keep their label
+        # first (D1), and answers are never double-prefixed.
+        prefix = _greeting_prefix(key, text)
+        if not ans.startswith(DEMO_LABEL) \
+                and not ans.startswith(prefix.strip()):
+            ans = prefix + ans
+    return ans
+
+
 # ---------- Multiple-chat history ----------
 # Chats live in st.session_state while the app runs. GUESTS stay
 # session-only: nothing is written anywhere, chats vanish with the
@@ -1565,6 +2178,9 @@ def get_reply(user_text, history=None):
 # mirrored to their private Supabase account - every query there
 # is filtered by their user id AND protected by Row Level
 # Security, so no student can ever see another's chats.
+# The automatic welcome block, rendered VISUALLY at the top of an
+# empty chat only (Phase 1 requirement): it is never stored in a
+# chat's messages, never saved, and never counted as a message.
 GREETING = {
     "role": "assistant",
     "content": "Hello! 👋 I am **UOS Library AI**. Ask me to find a book in the demo catalogue, or ask about official library hours, services, Turnitin and contact details. Try: *Find Python books*",
@@ -1590,7 +2206,10 @@ def start_new_chat():
     chat_id = uuid.uuid4().hex[:8]
     st.session_state.chats[chat_id] = {
         "title": "New chat",
-        "messages": [dict(GREETING)],
+        # The automatic welcome is NOT a conversation message
+        # (Phase 1 requirement): a new chat starts with an empty
+        # message list; the welcome is rendered visually only.
+        "messages": [],
         "last_active": _next_activity(),
     }
     st.session_state.current_chat_id = chat_id
@@ -1680,12 +2299,13 @@ def _notice(kind, text):
 
 def _load_db_chats(client, user):
     """Replace the session chats with the student's saved ones
-    (titles + timestamps come from the database; the static
-    greeting is prepended locally - it is never stored)."""
+    (titles + timestamps come from the database; only the stored
+    messages are loaded - the automatic welcome is never stored
+    and never inserted into a saved conversation)."""
     chats = {}
     convs = store.list_conversations(client, user["id"])
     for i, conv in enumerate(reversed(convs)):
-        msgs = [dict(GREETING)]
+        msgs = []
         for m in store.get_messages(client, user["id"], conv["id"]):
             if m.get("role") in ("user", "assistant"):
                 msgs.append({"role": m["role"],
@@ -1781,6 +2401,56 @@ def _delete_chat(chat_id):
                     "last_active", 0)))
         else:
             start_new_chat()
+
+
+def _rename_chat(chat_id, new_title):
+    """Rename one chat locally and, for a signed-in student, in
+    the saved conversation too (existing store function)."""
+    new_title = (new_title or "").strip()
+    chat = st.session_state.chats.get(chat_id)
+    if not new_title or chat is None:
+        return False
+    chat["title"] = new_title[:80]
+    user = _sb_user()
+    if user and chat.get("db_id"):
+        client = _sb_client()
+        if client is not None:
+            store.update_conversation(client, user["id"],
+                                      chat["db_id"], chat["title"])
+    return True
+
+
+def _regenerate_last():
+    """Re-answer the current chat's last user question through the
+    same get_reply() pipeline, replacing the previous assistant
+    reply instead of adding a second one. For a signed-in student
+    the previously saved assistant message is deleted first and
+    only the new reply is appended, so the saved history never
+    holds two replies to the same question. Returns True when a
+    regeneration happened."""
+    messages = st.session_state.messages
+    if len(messages) < 2 or messages[-1]["role"] != "assistant":
+        return False
+    if messages[-2]["role"] != "user":
+        return False
+    last_prompt = messages[-2]["content"]
+    history = messages[:-2]
+    messages.pop()  # drop the old reply; replaced below
+    with st.spinner(_t()["searching"]):
+        new_reply = get_reply(last_prompt, history=history)
+    messages.append({"role": "assistant", "content": new_reply})
+    touch_current_chat()
+    user = _sb_user()
+    if user:
+        chat = st.session_state.chats.get(
+            st.session_state.current_chat_id)
+        client = _sb_client()
+        if chat is not None and chat.get("db_id") and client is not None:
+            store.delete_last_assistant_message(
+                client, user["id"], chat["db_id"])
+            store.append_message(client, user["id"], chat["db_id"],
+                                 "assistant", new_reply)
+    return True
 
 
 def _account_panel():
@@ -1945,8 +2615,15 @@ UI_TEXT = {
     "English": {
         "tagline": "Your Smart Library Assistant",
         "support": "Search books \u2022 Explore resources \u2022 Get research assistance",
-        "welcome": "How can I help you today?",
-        "welcome_sub": "Ask anything about the UOS Library, its services, resources or research support.",
+        "welcome": "Discover. Learn. Research.",
+        "welcome_sub": "Welcome to UOS Library AI! We're delighted to have you here. Your smart library companion is ready to help you discover, learn and explore.",
+        "welcome_title": "Welcome to UOS Library AI!",
+        "welcome_how": "How can I help you today?",
+        "welcome_desc": "You can ask me about books, library services, research resources, and more.",
+        "search_ph": "Search books, or ask a question...",
+        "search_btn": "Search",
+        "subjects_h": "Popular Categories",
+        "official_h": "Official Library Information",
         "try": "Try asking:",
         "home": "Home", "new_chat": "New Chat", "history": "Chat History",
         "sec_main": "Main Navigation", "sec_discovery": "Library Discovery",
@@ -1955,6 +2632,14 @@ UI_TEXT = {
         "language": "Language", "theme": "Theme", "light": "Light", "dark": "Dark",
         "about": "About", "help": "Help", "clear": "Clear Chat",
         "placeholder": "Ask anything about your library...",
+        "search_chats": "Search chats...",
+        "manage": "Manage this chat",
+        "rename": "Rename",
+        "chat_name": "Chat name",
+        "delete_this": "Delete this chat",
+        "copy": "Copy response",
+        "regenerate": "\u21bb Regenerate",
+        "searching": "Searching the library...",
         "subjects": "Demo catalogue subjects",
         "links": "Official links",
         "account": "Student Account", "email": "Email",
@@ -1969,8 +2654,15 @@ UI_TEXT = {
     "Roman Urdu": {
         "tagline": "Your Smart Library Assistant",
         "support": "Search books \u2022 Explore resources \u2022 Get research assistance",
-        "welcome": "Main aaj aap ki kya madad kar sakta hun?",
-        "welcome_sub": "UOS Library, is ki services, resources ya research support ke bare mein kuch bhi poochein.",
+        "welcome": "Discover. Learn. Research.",
+        "welcome_sub": "UOS Library AI mein khush aamdeed! Aap ko yahan dekh kar bohat khushi hui. Aap ka smart library saathi discover, learn aur explore karne mein madad ke liye tayyar hai.",
+        "welcome_title": "UOS Library AI mein khush aamdeed!",
+        "welcome_how": "Aaj main aapki kis tarah madad kar sakta hoon?",
+        "welcome_desc": "Aap mujh se books, library services, research resources aur bohat kuch pooch sakte hain.",
+        "search_ph": "Books search karein, ya sawal poochein...",
+        "search_btn": "Search",
+        "subjects_h": "Maqbool Categories",
+        "official_h": "Official Library Information",
         "try": "Yeh pooch kar dekhein:",
         "home": "Home", "new_chat": "New Chat", "history": "Chat History",
         "sec_main": "Bunyadi Menu", "sec_discovery": "Library ke Hisse",
@@ -1979,6 +2671,14 @@ UI_TEXT = {
         "language": "Language", "theme": "Theme", "light": "Light", "dark": "Dark",
         "about": "About", "help": "Help", "clear": "Clear Chat",
         "placeholder": "Apni library ke bare mein kuch bhi poochein...",
+        "search_chats": "Chats search karein...",
+        "manage": "Is chat ko manage karein",
+        "rename": "Naam badlein",
+        "chat_name": "Chat ka naam",
+        "delete_this": "Yeh chat delete karein",
+        "copy": "Response copy karein",
+        "regenerate": "\u21bb Dobara jawab",
+        "searching": "Library search ho rahi hai...",
         "subjects": "Demo catalogue subjects",
         "links": "Official links",
         "account": "Student Account", "email": "Email",
@@ -2005,19 +2705,50 @@ CARDS = [
      "Get guidance on assignments, research methods and tools.",
      "Assignments, research methods aur tools par guidance lein.",
      "uos-card-green", "How do I write an abstract?", "How do I write an abstract?"),
-    ("globe", "Digital Resources", "Digital Resources",
-     "Explore e-books, e-journals, databases and online resources.",
-     "E-books, e-journals, databases aur online resources explore karein.",
-     "uos-card-purple", "What is the HEC Digital Library?", "What is the HEC Digital Library?"),
     ("bank", "Library Services", "Library Services",
      "Discover library facilities, services and user guidance.",
      "Library facilities, services aur user guidance discover karein.",
      "uos-card-yellow", "How many discussion rooms are there?", "How many discussion rooms are there?"),
+    ("globe", "Digital Resources", "Digital Resources",
+     "Explore e-books, e-journals, databases and online resources.",
+     "E-books, e-journals, databases aur online resources explore karein.",
+     "uos-card-purple", "What is the HEC Digital Library?", "What is the HEC Digital Library?"),
 ]
 
-# Sidebar Library Discovery order (Stage 4.5): Book Search,
-# Digital Resources, Library Services, Research Help.
-DISCOVERY_CARDS = [CARDS[0], CARDS[2], CARDS[3], CARDS[1]]
+# Homepage card order (Premium redesign, approved 2026-12-03):
+# Search Books, Research Help, Library Services, Digital Resources.
+# Sidebar Library Discovery order stays as before (Stage 4.5):
+# Book Search, Digital Resources, Library Services, Research Help.
+DISCOVERY_CARDS = [CARDS[0], CARDS[3], CARDS[2], CARDS[1]]
+
+# Popular subject categories for the homepage row: the demo
+# catalogue's real subjects, each routed to the existing book
+# search via a "Show <subject> books" prompt.
+SUBJECT_CATEGORIES = [
+    "Computer Science",
+    "Information Management",
+    "Business",
+    "Library Science",
+    "Engineering",
+]
+
+# Inline SVG books/library illustration for the hero (navy + gold
+# line art, no image asset - decision D4 of the redesign).
+_HERO_SVG = (
+    '<svg width="170" height="104" viewBox="0 0 200 120" fill="none" '
+    'stroke="#D6AD62" stroke-width="2.4" stroke-linecap="round" '
+    'stroke-linejoin="round" aria-hidden="true">'
+    '<path d="M28 100 V34 a6 6 0 0 1 6-6 h10 a6 6 0 0 1 6 6 v66"/>'
+    '<path d="M40 36 v52" stroke="#E8CF9A"/>'
+    '<path d="M62 100 V44 a6 6 0 0 1 6-6 h9 a6 6 0 0 1 6 6 v56"/>'
+    '<path d="M150 100 V30 a6 6 0 0 0-6-6 h-10 a6 6 0 0 0-6 6 v70"/>'
+    '<path d="M139 32 v50" stroke="#E8CF9A"/>'
+    '<path d="M88 100 c8-5 16-5 24 0 c8-5 16-5 24 0 V58 c-8-5-16-5-24 0 c-8-5-16-5-24 0 z" fill="rgba(214,173,98,.12)"/>'
+    '<path d="M112 58 v42"/>'
+    '<path d="M20 104 h160" stroke="#FFFFFF" stroke-opacity=".55"/>'
+    '<path d="M96 22 l1.8 4.2 L102 28 l-4.2 1.8 L96 34 l-1.8-4.2 L90 28 l4.2-1.8 z" fill="#D6AD62" stroke="none"/>'
+    "</svg>"
+)
 
 # Suggested-question chips from the approved reference (EN + RU forms).
 CHIPS = [
@@ -2025,6 +2756,16 @@ CHIPS = [
     ("What is the HEC Digital Library?", "HEC Digital Library kya hai?"),
     ("How do I use Google Scholar?", "How do I use Google Scholar?"),
     ("What facilities does the library offer?", "What facilities does the library offer?"),
+]
+
+# Homepage starter suggestions (Phase 1 cleanup, approved
+# 2026-12-07): exactly these four, (English, Roman Urdu) pairs -
+# the label is also the prompt submitted into the chat flow.
+STARTERS = [
+    ("How can I issue a book?", "Book kaise issue karte hain?"),
+    ("How can I search for a book?", "Book kaise search karte hain?"),
+    ("What facilities does the library offer?", "Library mein kya kya facilities hain?"),
+    ("Help me with research resources.", "Research resources mein meri madad karein."),
 ]
 
 # Library Categories (sidebar expander): label -> prompt the chatbot
@@ -2088,8 +2829,17 @@ DISCLAIMER = (
 
 _CSS = """
 <style>
+/* ===== Premium redesign (approved 2026-12-03): system sans stack,
+   deep navy #142746 + royal gold #D6AD62 + white, soft grey #F2F5F9.
+   Presentation only - no logic changes. ===== */
+[data-testid="stAppViewContainer"], section[data-testid="stSidebar"],
+[data-testid="stAppViewContainer"] button, [data-testid="stAppViewContainer"] input,
+[data-testid="stAppViewContainer"] textarea {
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto,
+    "Helvetica Neue", Arial, sans-serif;
+}
 /* ===== Sidebar: fixed dark navy in both themes ===== */
-section[data-testid="stSidebar"] { background: #0B2345; min-width: 290px; }
+section[data-testid="stSidebar"] { background: #142746; min-width: 290px; }
 section[data-testid="stSidebar"] h1, section[data-testid="stSidebar"] h2,
 section[data-testid="stSidebar"] h3, section[data-testid="stSidebar"] p,
 section[data-testid="stSidebar"] label, section[data-testid="stSidebar"] span,
@@ -2108,35 +2858,82 @@ section[data-testid="stSidebar"] [data-testid="stExpander"] {
   background: rgba(255,255,255,.04); border-color: rgba(255,255,255,.14);
 }
 /* ===== Main workspace: light theme ===== */
-[data-testid="stAppViewContainer"] { background: #F6F8FB; }
+[data-testid="stAppViewContainer"] { background: #F2F5F9; }
 [data-testid="stAppViewContainer"] .block-container { padding-top: 1.4rem; max-width: 1200px; }
 [data-testid="stAppViewContainer"] button {
   border-radius: 999px !important; background: #FFFFFF !important;
-  border: 1px solid #D3DEEB !important; color: #0B2345 !important;
+  border: 1px solid #D3DEEB !important; color: #142746 !important;
 }
-[data-testid="stAppViewContainer"] button:hover { border-color: #0B2345 !important; }
+[data-testid="stAppViewContainer"] button:hover { border-color: #142746 !important; }
 .uos-banner {
-  background: linear-gradient(115deg, #E7F0FD 0%, #F4F9FF 55%, #EAF6EE 100%);
-  border: 1px solid #DCE7F5; border-radius: 20px; padding: 26px 30px; margin-bottom: 10px;
+  background: linear-gradient(115deg, #142746 0%, #1E3A5F 60%, #142746 100%);
+  border: 1px solid #142746; border-bottom: 3px solid #D6AD62;
+  border-radius: 20px; padding: 26px 30px; margin-bottom: 10px;
+  box-shadow: 0 6px 24px rgba(20,39,70,.18);
 }
-.uos-banner h1 { color: #0B2345; font-size: 2.1rem; margin: 0; }
-.uos-banner .tag { color: #33506E; font-size: 1.05rem; margin-top: 2px; }
+.uos-banner h1 { color: #FFFFFF; font-size: 2.1rem; margin: 0; }
+.uos-banner .tag { color: #E8CF9A; font-size: 1.05rem; margin-top: 2px; }
 .uos-banner .sup {
-  display: inline-block; margin-top: 12px; background: rgba(255,255,255,.75);
-  border: 1px solid #D3DEEB; color: #33506E; border-radius: 999px;
+  display: inline-block; margin-top: 12px; background: rgba(255,255,255,.10);
+  border: 1px solid rgba(214,173,98,.55); color: #F2E3BC; border-radius: 999px;
   padding: 4px 14px; font-size: .85rem;
 }
+.uos-hero-art { margin-left: auto; flex: 0 0 auto; }
 .uos-welcome { text-align: center; margin: 18px 0 6px 0; }
-.uos-welcome h1 { color: #0B2345; font-size: 2.3rem; margin-bottom: 4px; }
-.uos-welcome p { color: #5A6E84; font-size: 1.02rem; }
-.uos-card { border-radius: 16px; padding: 18px 18px 12px 18px; min-height: 138px; }
-.uos-card-blue { background: #E2EDFC; } .uos-card-green { background: #E2F4E8; }
-.uos-card-purple { background: #EDE7FA; } .uos-card-yellow { background: #FAF0D7; }
-.uos-card h3 { color: #12283F; margin: 10px 0 4px 0; font-size: 1.06rem; }
-.uos-card p { color: #47617E; font-size: .88rem; line-height: 1.35; margin: 0; }
+.uos-welcome h1 { color: #142746; font-size: 2.3rem; margin-bottom: 4px; }
+.uos-welcome h1 .gold { color: #B8912F; }
+.uos-welcome p { color: #5A6E84; font-size: 1.02rem; max-width: 640px; margin: 0 auto; }
+.uos-card {
+  border-radius: 16px; padding: 18px 18px 12px 18px; min-height: 138px;
+  background: #142746; border: 1px solid #142746; border-top: 3px solid #D6AD62;
+  box-shadow: 0 4px 16px rgba(20,39,70,.16);
+}
+.uos-card-blue, .uos-card-green, .uos-card-purple, .uos-card-yellow { background: #142746; }
+.uos-card h3 { color: #FFFFFF; margin: 10px 0 4px 0; font-size: 1.06rem; }
+.uos-card p { color: #C9D6E8; font-size: .88rem; line-height: 1.35; margin: 0; }
 div[data-testid="stColumn"]:has(.uos-card) button {
-  background: rgba(255,255,255,.65) !important; border: none !important;
-  color: #0B2345 !important; font-weight: 600;
+  background: #FFFFFF !important; border: 1px solid #D6AD62 !important;
+  color: #142746 !important; font-weight: 600;
+}
+div[data-testid="stColumn"]:has(.uos-card) button:hover {
+  background: #FBF3DF !important; border-color: #B8912F !important;
+}
+.uos-official {
+  background: #FFFFFF; border: 1px solid #D3DEEB; border-left: 4px solid #D6AD62;
+  border-radius: 14px; padding: 16px 20px; margin-top: 14px;
+}
+.uos-official h3 { color: #142746; margin: 0 0 6px 0; font-size: 1.02rem; }
+.uos-official p { color: #47617E; font-size: .92rem; margin: 0 0 4px 0; }
+.uos-cat-scroll, .uos-cards-row, .uos-chips-row { display: none; }
+/* ===== Mobile layout (separately optimised, not shrunk desktop) ===== */
+@media (max-width: 768px) {
+  [data-testid="stAppViewContainer"] .block-container { padding-top: .8rem; }
+  .uos-banner { padding: 18px 18px; }
+  .uos-banner h1 { font-size: 1.45rem; }
+  .uos-hero-art { display: none; }
+  .uos-welcome { margin: 10px 0 2px 0; }
+  .uos-welcome h1 { font-size: 1.55rem; }
+  .uos-welcome p { font-size: .95rem; }
+  .uos-card { min-height: 0; padding: 14px 14px 10px 14px; }
+  /* Quick-action cards: two columns */
+  div[data-testid="stHorizontalBlock"]:has(.uos-cards-row) { flex-wrap: wrap; }
+  div[data-testid="stHorizontalBlock"]:has(.uos-cards-row) > div[data-testid="stColumn"] {
+    flex: 1 1 44% !important; min-width: 44%;
+  }
+  /* Categories: one horizontal scrolling row */
+  div[data-testid="stHorizontalBlock"]:has(.uos-cat-scroll) {
+    flex-wrap: nowrap; overflow-x: auto; padding-bottom: 6px;
+  }
+  div[data-testid="stHorizontalBlock"]:has(.uos-cat-scroll) > div[data-testid="stColumn"] {
+    flex: 0 0 auto !important; min-width: 0;
+  }
+  div[data-testid="stHorizontalBlock"]:has(.uos-cat-scroll) button { white-space: nowrap; }
+  /* Suggested questions: full-width, touch-friendly */
+  div[data-testid="stHorizontalBlock"]:has(.uos-chips-row) { flex-wrap: wrap; }
+  div[data-testid="stHorizontalBlock"]:has(.uos-chips-row) > div[data-testid="stColumn"] {
+    flex: 1 1 100% !important; min-width: 100%;
+  }
+  [data-testid="stAppViewContainer"] button { min-height: 44px; }
 }
 [data-testid="stChatMessage"] {
   background: #FFFFFF; border: 1px solid #E1E9F2; border-radius: 14px;
@@ -2154,18 +2951,23 @@ div[data-testid="stColumn"]:has(.uos-card) button {
   background: #16283F !important; border-color: #2A425F !important; color: #E9F0F8 !important;
 }
 [data-testid="stAppViewContainer"]:has(.uos-dark) .uos-banner {
-  background: linear-gradient(115deg, #12283F 0%, #10233A 60%, #14301F 100%);
-  border-color: #24405F;
+  background: linear-gradient(115deg, #0C1A2E 0%, #142746 60%, #0C1A2E 100%);
+  border-color: #24405F; border-bottom: 3px solid #D6AD62;
 }
-[data-testid="stAppViewContainer"]:has(.uos-dark) .uos-banner .tag { color: #B9C7D9; }
+[data-testid="stAppViewContainer"]:has(.uos-dark) .uos-banner .tag { color: #E8CF9A; }
 [data-testid="stAppViewContainer"]:has(.uos-dark) .uos-banner .sup {
-  background: rgba(255,255,255,.06); border-color: #2A425F; color: #B9C7D9;
+  background: rgba(255,255,255,.06); border-color: rgba(214,173,98,.55); color: #F2E3BC;
 }
 [data-testid="stAppViewContainer"]:has(.uos-dark) .uos-welcome p { color: #AFC2D8 !important; }
-[data-testid="stAppViewContainer"]:has(.uos-dark) .uos-card-blue { background: #1C3257; }
-[data-testid="stAppViewContainer"]:has(.uos-dark) .uos-card-green { background: #1E4030; }
-[data-testid="stAppViewContainer"]:has(.uos-dark) .uos-card-purple { background: #322A55; }
-[data-testid="stAppViewContainer"]:has(.uos-dark) .uos-card-yellow { background: #4A3D20; }
+[data-testid="stAppViewContainer"]:has(.uos-dark) .uos-card-blue,
+[data-testid="stAppViewContainer"]:has(.uos-dark) .uos-card-green,
+[data-testid="stAppViewContainer"]:has(.uos-dark) .uos-card-purple,
+[data-testid="stAppViewContainer"]:has(.uos-dark) .uos-card-yellow { background: #1B3358; }
+[data-testid="stAppViewContainer"]:has(.uos-dark) .uos-official {
+  background: #13253D; border-color: #24405F; border-left: 4px solid #D6AD62;
+}
+[data-testid="stAppViewContainer"]:has(.uos-dark) .uos-official h3 { color: #F2F6FB !important; }
+[data-testid="stAppViewContainer"]:has(.uos-dark) .uos-official p { color: #C3D2E4 !important; }
 [data-testid="stAppViewContainer"]:has(.uos-dark) .uos-card h3 { color: #F2F6FB !important; }
 [data-testid="stAppViewContainer"]:has(.uos-dark) .uos-card p { color: #C3D2E4 !important; }
 [data-testid="stAppViewContainer"]:has(.uos-dark) div[data-testid="stColumn"]:has(.uos-card) button {
@@ -2184,8 +2986,8 @@ div[data-testid="stColumn"]:has(.uos-card) button {
   color: #8FA9C7 !important; font-weight: 700; margin: 10px 0 4px 0;
 }
 section[data-testid="stSidebar"] button[data-testid="stBaseButton-primary"] {
-  background: #2E6BD8 !important; border-color: #2E6BD8 !important;
-  color: #FFFFFF !important;
+  background: #D6AD62 !important; border-color: #D6AD62 !important;
+  color: #142746 !important; font-weight: 700;
 }
 section[data-testid="stSidebar"] [data-testid="stExpander"] {
   background: rgba(255,255,255,.09) !important;
@@ -2195,7 +2997,7 @@ section[data-testid="stSidebar"] [data-testid="stCaptionContainer"] p {
   color: #C9D9EE !important;
 }
 .uos-guest-note {
-  background: rgba(46,107,216,.20); border-left: 3px solid #7FB0F5;
+  background: rgba(214,173,98,.16); border-left: 3px solid #D6AD62;
   border-radius: 8px; padding: 9px 12px; color: #EAF1F9 !important;
   font-size: .86rem; line-height: 1.45; margin: 6px 0;
 }
@@ -2227,6 +3029,28 @@ section[data-testid="stSidebar"] [data-testid="stCaptionContainer"] p {
 [data-testid="stAppViewContainer"]:has(.uos-dark) [data-testid="stChatMessage"] a {
   color: #9CC2F2;
 }
+/* ===== ChatGPT-style conversation layout (marker .uos-chatview) ===== */
+[data-testid="stAppViewContainer"]:has(.uos-chatview) .block-container {
+  max-width: 880px;
+}
+.uos-usermsg, .uos-chatview { display: none; }
+[data-testid="stChatMessage"]:has(.uos-usermsg) {
+  flex-direction: row-reverse; margin-left: auto; max-width: 82%;
+  background: #E7EEF7; border: 1px solid #C9D8EC; border-radius: 16px;
+}
+[data-testid="stChatMessage"]:has(.uos-usermsg) [data-testid="stChatMessageContent"] {
+  text-align: left;
+}
+[data-testid="stChatMessage"]:not(:has(.uos-usermsg)) {
+  background: transparent; border: none; padding-left: 4px;
+}
+[data-testid="stAppViewContainer"]:has(.uos-dark) [data-testid="stChatMessage"]:has(.uos-usermsg) {
+  background: #1B3358; border-color: #2A425F;
+}
+[data-testid="stAppViewContainer"]:has(.uos-dark) [data-testid="stChatMessage"]:not(:has(.uos-usermsg)) {
+  background: transparent;
+}
+[data-testid="stChatInput"] { border-radius: 20px !important; }
 </style>
 """
 
@@ -2265,8 +3089,8 @@ def _sidebar():
         # --- Branding (book icon, no unverified university seal) ---
         st.markdown(
             f'<div style="display:flex;gap:12px;align-items:center">'
-            f'<div style="background:rgba(255,255,255,.10);border:1px solid rgba(255,255,255,.25);'
-            f'border-radius:12px;padding:9px 10px">{_icon("book", 26, "#FFFFFF")}</div>'
+            f'<div style="background:rgba(214,173,98,.14);border:1px solid rgba(214,173,98,.55);'
+            f'border-radius:12px;padding:9px 10px">{_icon("book", 26, "#D6AD62")}</div>'
             f'<div><div style="font-size:1.25rem;font-weight:700;color:#FFFFFF">UOS Library AI</div>'
             f'<div style="font-size:.82rem;color:#B9CBE4">University of Sargodha</div>'
             f'<div style="font-size:.78rem;color:#8FA9C7">{T["tagline"]}</div>'
@@ -2290,8 +3114,17 @@ def _sidebar():
             st.session_state.show_history = not st.session_state.get("show_history", True)
             st.rerun()
         if st.session_state.get("show_history", True):
+            # Search Chats: display-only filter over the history
+            # list (matches titles, case-insensitive).
+            chat_filter = st.text_input(
+                T["search_chats"], key="chat_search",
+                label_visibility="collapsed",
+                placeholder=T["search_chats"],
+            ).strip().lower()
             # Most recently ACTIVE chat first; click reopens it.
             for chat_id, chat in sorted_chat_items():
+                if chat_filter and chat_filter not in chat["title"].lower():
+                    continue
                 label = chat["title"]
                 if chat_id == st.session_state.current_chat_id:
                     label = f"\u25b6 {label}"
@@ -2301,6 +3134,25 @@ def _sidebar():
                         "chat" if len(chat["messages"]) > 1 else "home"
                     )
                     st.rerun()
+            # Manage the current chat: rename or delete it. Both
+            # reuse the existing state/store functions.
+            _cur_id = st.session_state.get("current_chat_id")
+            _cur = st.session_state.chats.get(_cur_id) if _cur_id else None
+            if _cur is not None:
+                with st.expander(T["manage"]):
+                    new_name = st.text_input(
+                        T["chat_name"], value=_cur["title"],
+                        key=f"rename_{_cur_id}",
+                    )
+                    if st.button(T["rename"], key=f"rename_btn_{_cur_id}",
+                                 use_container_width=True):
+                        if _rename_chat(_cur_id, new_name):
+                            st.rerun()
+                    if st.button(T["delete_this"], key=f"del_btn_{_cur_id}",
+                                 use_container_width=True):
+                        _delete_chat(_cur_id)
+                        st.session_state.view = "home"
+                        st.rerun()
         st.divider()
         # --- Library Discovery: categories + four shortcuts in
         # the Stage 4.5 order (Book Search, Digital Resources,
@@ -2355,38 +3207,37 @@ def _sidebar():
 
 
 def _dashboard():
-    """Welcome dashboard shown before the conversation starts."""
+    """Clean welcome homepage (Phase 1 cleanup, approved
+    2026-12-07): ONLY the branding, the tagline, the welcome
+    message, the four starter suggestions and the main chat input
+    (rendered by main() below the dashboard, as before). No
+    timings, links, contact details, cards or categories here -
+    that information stays in the knowledge base and appears
+    inside the conversation when a relevant question is asked.
+    The welcome is pure UI: it is never a conversation message."""
     T = _t()
     ru = _lang_idx()
     st.markdown(
         f'<div class="uos-banner"><div style="display:flex;gap:16px;align-items:center">'
-        f'<div>{_icon("book", 52, "#0B2345", 1.6)}</div>'
-        f'<div><h1>UOS Library AI</h1><div class="tag">{T["tagline"]}</div>'
-        f'<div class="sup">{T["support"]}</div></div></div></div>',
+        f'<div>{_icon("book", 52, "#D6AD62", 1.6)}</div>'
+        f'<div><h1>UOS Library AI</h1><div class="tag">{T["tagline"]}</div></div>'
+        f"</div></div>",
         unsafe_allow_html=True,
     )
     st.markdown(
-        f'<div class="uos-welcome"><h1>{T["welcome"]}</h1><p>{T["welcome_sub"]}</p></div>',
+        f'<div class="uos-welcome"><h1>{T["welcome_title"]}</h1>'
+        f'<div class="tag">{T["tagline"]}</div>'
+        f'<p><strong>{T["welcome_how"]}</strong></p>'
+        f'<p>{T["welcome_desc"]}</p></div>',
         unsafe_allow_html=True,
     )
-    cols = st.columns(4)
-    for i, card in enumerate(CARDS):
-        with cols[i]:
-            st.markdown(
-                f'<div class="uos-card {card[5]}">{_icon(card[0], 32, "#0B2345", 1.7)}'
-                f"<h3>{card[1] if ru == 0 else card[2]}</h3>"
-                f"<p>{card[3] if ru == 0 else card[4]}</p></div>",
-                unsafe_allow_html=True,
-            )
-            if st.button("Open \u2192", key=f"card_{i}", use_container_width=True):
-                _submit(card[6] if ru == 0 else card[7])
-                st.rerun()
-    st.markdown(f"**\u2726 {T['try']}**")
-    chip_cols = st.columns(4)
-    for i, chip in enumerate(CHIPS):
-        with chip_cols[i]:
-            label = chip[ru]
-            if st.button(label, key=f"chip_{i}", use_container_width=True):
+    # --- The four starter suggestions (approved wording) ---
+    cols = st.columns(2)
+    for i, starter in enumerate(STARTERS):
+        with cols[i % 2]:
+            label = starter[ru]
+            if st.button(label, key=f"starter_{i}",
+                         use_container_width=True):
                 _submit(label)
                 st.rerun()
 
@@ -2460,7 +3311,7 @@ def main():
                 # conversation entirely (database + sidebar).
                 _delete_chat(chat_id)
             else:
-                chat["messages"] = [dict(GREETING)]
+                chat["messages"] = []
                 chat["title"] = "New chat"
                 st.session_state.messages = chat["messages"]
             st.session_state.view = "home"
@@ -2486,10 +3337,46 @@ def main():
     if st.session_state.view == "home":
         _dashboard()
     else:
-        for msg in messages:
+        # Marker enabling the centered ChatGPT-style layout CSS.
+        st.markdown('<div class="uos-chatview"></div>',
+                    unsafe_allow_html=True)
+        if not messages:
+            # Empty chat: show the welcome block VISUALLY only -
+            # it is not added to the conversation messages.
+            with st.chat_message("assistant",
+                                 avatar=_avatar_for("assistant")):
+                st.markdown(GREETING["content"])
+        for idx, msg in enumerate(messages):
             with st.chat_message(msg["role"],
                                  avatar=_avatar_for(msg["role"])):
+                if msg["role"] == "user":
+                    # Marker enabling right-aligned user bubbles.
+                    st.markdown('<div class="uos-usermsg"></div>',
+                                unsafe_allow_html=True)
                 st.markdown(msg["content"])
+                if msg["role"] == "assistant" and idx > 0:
+                    # Copy control: st.code renders with Streamlit's
+                    # own built-in copy button - a real, working
+                    # copy mechanism, not a decorative button.
+                    with st.expander(T["copy"]):
+                        st.code(msg["content"], language=None)
+        # Regenerate: only for a real last exchange.
+        if (len(messages) >= 2 and messages[-1]["role"] == "assistant"
+                and messages[-2]["role"] == "user"):
+            if st.button(T["regenerate"], key="regen_btn"):
+                _regenerate_last()
+                st.rerun()
+        # Follow-up suggestions (same verified chips as the home
+        # screen), routed through the normal _submit() flow.
+        st.markdown(f"**\u2726 {T['try']}**")
+        chip_cols = st.columns(4)
+        for i, chip in enumerate(CHIPS):
+            with chip_cols[i]:
+                label = chip[_lang_idx()]
+                if st.button(label, key=f"chat_chip_{i}",
+                             use_container_width=True):
+                    _submit(label)
+                    st.rerun()
 
     # --- Chat input + queued prompts (cards, chips, categories) ---
     prompt = st.chat_input(T["placeholder"])
@@ -2502,8 +3389,9 @@ def main():
         st.session_state.messages.append({"role": "user", "content": prompt})
         # Conversation history (this chat only) lets the Groq layer
         # understand follow-ups; deterministic layers ignore it.
-        reply = get_reply(prompt,
-                          history=st.session_state.messages[:-1])
+        with st.spinner(T["searching"]):
+            reply = get_reply(prompt,
+                              history=st.session_state.messages[:-1])
         st.session_state.messages.append({"role": "assistant", "content": reply})
         # Stage 4: save the exchange to the student's account
         # (no-op for guests - nothing is stored for them).

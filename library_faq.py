@@ -41,7 +41,7 @@ wrong policy answer.
 
 import re
 
-SRC_COC = "https://www.scribd.com/document/767759639/Code-of-Conduct-Wazir-Agha-Library-UOS"
+SRC_COC = "Wazir Agha Library Code of Conduct (library guidance document)"
 SRC_FORM = "https://library.su.edu.pk/files/Books%20Price%20speicemen%20Performa.pdf"
 SRC_INFO = "https://library.su.edu.pk/information"
 SRC_HOME = "https://library.su.edu.pk/"

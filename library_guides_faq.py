@@ -27,8 +27,7 @@ from library_faq import _content_words, _normalize, _phrase_score
 SRC_INFO = "https://library.su.edu.pk/information"
 SRC_RSL = "https://library.su.edu.pk/supportlab"
 SRC_PAKCAT = "https://pakcat.pastic.gov.pk/library/45/university-of-sargodha"
-SRC_COC = ("https://www.scribd.com/document/767759639/"
-           "Code-of-Conduct-Wazir-Agha-Library-UOS")
+SRC_COC = "Wazir Agha Library Code of Conduct (library guidance document)"
 
 CONTACT_LINE = "library@uos.edu.pk · 048-9230587"
 

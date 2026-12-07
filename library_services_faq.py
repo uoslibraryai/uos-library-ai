@@ -44,7 +44,7 @@ SRC_INFO = "https://library.su.edu.pk/information"
 SRC_RSL = "https://library.su.edu.pk/supportlab"
 SRC_HOME = "https://library.su.edu.pk/"
 SRC_MAIN = "https://www.su.edu.pk/wazir_agha_library"
-SRC_COC = "https://www.scribd.com/document/767759639/Code-of-Conduct-Wazir-Agha-Library-UOS"
+SRC_COC = "Wazir Agha Library Code of Conduct (library guidance document)"
 
 CONTACT_LINE = "library@uos.edu.pk | 048-9230587"
 

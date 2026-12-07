@@ -255,3 +255,29 @@ def delete_conversation(client, user_id, conversation_id):
         return True
     except Exception:
         return False
+
+
+def delete_last_assistant_message(client, user_id, conversation_id):
+    """Delete the most recent assistant message of an own
+    conversation. Used by Regenerate so the saved history never
+    holds two assistant replies to the same question. Returns
+    True when a row was deleted."""
+    try:
+        res = (client.table("messages")
+               .select("id")
+               .eq("user_id", user_id)
+               .eq("conversation_id", conversation_id)
+               .eq("role", "assistant")
+               .order("created_at", desc=True)
+               .limit(1)
+               .execute())
+        if not res.data:
+            return False
+        (client.table("messages")
+         .delete()
+         .eq("user_id", user_id)
+         .eq("id", res.data[0]["id"])
+         .execute())
+        return True
+    except Exception:
+        return False
