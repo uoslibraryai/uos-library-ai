@@ -57,6 +57,7 @@ from library_academic_faq import FAQS as ACADEMIC_FAQS, academic_faq_answer
 from library_digital_faq import FAQS as DIGITAL_FAQS, digital_faq_answer
 from library_services_faq import FAQS as SERVICES_FAQS, service_faq_answer
 from library_guides_faq import FAQS as GUIDES_FAQS, guide_faq_answer
+import catalogue_data
 
 # ---------- DEMO sample policies (student project ONLY - NOT UOS policy) ----------
 # These sample rules exist only so the demo can show how a policy answer
@@ -1675,6 +1676,138 @@ def _resolve_followup(text, low, norm, roman_urdu, history):
     return None
 
 
+_BARCODE_KW = re.compile(
+    r"(?:barcode|book\s*(?:number|no\.?|num))\s*(?:is|:|#)?\s*"
+    r"([A-Za-z0-9][A-Za-z0-9\-]*)", re.I)
+_AUTHOR_PATTERNS = (
+    re.compile(r"(?:books?|kitabein|kitaabein)\s+(?:written\s+)?by\s+(.+)", re.I),
+    re.compile(r"written\s+by\s+(.+)", re.I),
+    re.compile(r"(?:search\s+|find\s+)?author[:\s]+(.+)", re.I),
+    re.compile(r"(.+?)\s+ki\s+(?:books?|kitabein|kitaabein)", re.I),
+    re.compile(r"(.+?)\s+ke\s+(?:books?|kitabein|kitaabein)", re.I),
+)
+_TITLE_PATTERNS = (
+    re.compile(r"(?:book|kitab)\s+(?:named|titled)\s+(.+)", re.I),
+    re.compile(r"(?:search\s+|find\s+)?title[:\s]+(.+)", re.I),
+    re.compile(r"(.+?)\s+wali\s+(?:book|books|kitab|kitabein|kitaabein)", re.I),
+    re.compile(r"(.+?)\s+wale\s+(?:book|books|kitab|kitabein|kitaabein)", re.I),
+)
+_FILLER_END = re.compile(
+    r"\s+(?:dikhao|dikha|batao|search|find|chahiye|please|book|books|"
+    r"kitab|kitabein|kitaabein)\s*$", re.I)
+
+
+def _clean_term(term):
+    term = (term or "").strip(" .?!,'\"")
+    prev = None
+    while prev != term:
+        prev = term
+        term = _FILLER_END.sub("", term).strip(" .?!,'\"")
+    return term
+
+
+def _catalogue_answer(text, low, roman_urdu):
+    """Official-catalogue intent routing (step 4d). Returns an
+    answer string, or None to let the normal routes continue.
+    Fails safe: any catalogue error behaves as 'no intent'."""
+    try:
+        return _catalogue_answer_inner(text, low, roman_urdu)
+    except Exception:
+        return None
+
+
+def _catalogue_answer_inner(text, low, roman_urdu):
+    stripped = text.strip()
+    # --- Barcode: explicit keyword ("barcode 20088", "book
+    # number 20088", "find book number 20088") ---
+    m = _BARCODE_KW.search(text)
+    if m:
+        code = m.group(1).strip()
+        recs = catalogue_data.search_barcode(code)
+        if recs:
+            return catalogue_data.format_records(recs, roman_urdu)
+        return catalogue_data.not_found_barcode(code, roman_urdu)
+    if re.search(r"\b(barcode|book\s*(?:number|no\.?|num))\b", low) and (
+            len(stripped.split()) <= 4 or re.search(
+                r"\b(find|search|show|lookup|check|dikhao|batao)\b", low)) and not re.match(
+            r"(what|why|how|kya|explain|define)\b", low):
+        # Keyword but no readable number attached (short or
+        # clearly a lookup request - concept questions like 'What
+        # is a barcode?' fall through to the normal routes).
+        return ("Please share the book's barcode number and I will "
+                "look it up in the library catalogue (provided "
+                "dataset). Example: `barcode 20088`."
+                if not roman_urdu else
+                "Baraye meharbani kitab ka barcode number likh dein, "
+                "main library catalogue (provided dataset) mein "
+                "check kar dunga. Masalan: `barcode 20088`.")
+    # --- "details <barcode>" opens a listed record ---
+    m = re.match(r"(?:details?|show(?:\s+details)?(?:\s+of)?)\s+"
+                 r"([A-Za-z0-9][A-Za-z0-9\-]*)\s*$", stripped, re.I)
+    if m and any(ch.isdigit() for ch in m.group(1)):
+        recs = catalogue_data.search_barcode(m.group(1))
+        if recs:
+            return catalogue_data.format_records(recs, roman_urdu)
+        return catalogue_data.not_found_barcode(m.group(1), roman_urdu)
+    # --- Bare token that IS a barcode ("20088", "SL45044") ---
+    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9\-]*", stripped):
+        recs = catalogue_data.search_barcode(stripped)
+        if recs:
+            return catalogue_data.format_records(recs, roman_urdu)
+    # --- "<token> wali book" where the token is a barcode ---
+    m = re.match(r"([A-Za-z0-9][A-Za-z0-9\-]*)\s+wali\s+"
+                 r"(?:book|kitab)", stripped, re.I)
+    if m:
+        recs = catalogue_data.search_barcode(m.group(1))
+        if recs:
+            return catalogue_data.format_records(recs, roman_urdu)
+    # --- Demonstrative without a name ('is title ki books
+    # search karo') - ask for the actual title/author ---
+    if re.search(r"\b(this|that|is|us)\s+(title|author)\b", low) or \
+            re.search(r"\b(title|author)\s+ki\s+(books?|kitabein)\b", low):
+        if "author" in low:
+            return ("Please tell me the author's name and I will "
+                    "search the library catalogue (provided "
+                    "dataset) for their books."
+                    if not roman_urdu else
+                    "Author ka naam bata dein, main library "
+                    "catalogue (provided dataset) mein un ki "
+                    "kitabein search kar dunga.")
+        return ("Please tell me the book's title and I will search "
+                "the library catalogue (provided dataset) for it."
+                if not roman_urdu else
+                "Kitab ka title bata dein, main library catalogue "
+                "(provided dataset) mein search kar dunga.")
+    # --- Author intent ---
+    for pat in _AUTHOR_PATTERNS:
+        m = pat.search(stripped)
+        if m:
+            term = _clean_term(m.group(1))
+            if len(term) >= 3:
+                rows, total = catalogue_data.search_author(term)
+                if rows:
+                    return catalogue_data.format_list(
+                        rows, total, "author", term, roman_urdu)
+    # --- Title intent ---
+    for pat in _TITLE_PATTERNS:
+        m = pat.search(stripped)
+        if m:
+            term = _clean_term(m.group(1))
+            if len(term) >= 3:
+                rows, total = catalogue_data.search_title(term)
+                if rows:
+                    return catalogue_data.format_list(
+                        rows, total, "title", term, roman_urdu)
+    # --- Plain exact-title message ("<full title>") ---
+    if len(stripped.split()) <= 8:
+        rows, total = catalogue_data.search_title(stripped)
+        if total == 1 and rows and \
+                catalogue_data._norm(rows[0].get("title")) == \
+                catalogue_data._norm(stripped):
+            return catalogue_data.format_record(rows[0], roman_urdu)
+    return None
+
+
 def _get_reply_main(user_text, history=None):
     """Main brain, in order: explicit demo-policy request,
     strict FAQ modules, unpublished-policy honesty, multi-topic and
@@ -1827,6 +1960,21 @@ def _get_reply_main(user_text, history=None):
     if _meta:
         return _meta
 
+    # 3b. Explicit barcode lookup ('barcode 20088', 'find book
+    # number 20088'): checked BEFORE the official routes because
+    # the contact route would otherwise hijack the word 'number'.
+    # Only fires with a concrete number attached (digits present).
+    _bm = _BARCODE_KW.search(text)
+    if _bm and any(ch.isdigit() for ch in _bm.group(1)):
+        try:
+            _recs = catalogue_data.search_barcode(_bm.group(1).strip())
+            if _recs:
+                return catalogue_data.format_records(_recs, roman_urdu)
+            return catalogue_data.not_found_barcode(
+                _bm.group(1).strip(), roman_urdu)
+        except Exception:
+            pass
+
     # 4. Official verified information (library_info.py), with sources.
     # Keywords are checked against the original text AND the
     # spelling-normalized text, so 'servise' still finds services.
@@ -1855,6 +2003,16 @@ def _get_reply_main(user_text, history=None):
     overview = _overview_fact_key(norm_tokens)
     if overview:
         return get_fact(overview, roman_urdu)
+
+    # 4d. OFFICIAL catalogue search (library_catalogue.db, the
+    # library-provided dataset): barcode (exact), title and author
+    # searches with explicit intent signals. Runs before the demo
+    # book search; on no catalogue match it returns None and the
+    # normal demo routes continue unchanged. The two catalogues
+    # are never mixed and are labelled differently.
+    _cat = _catalogue_answer(text, low, roman_urdu)
+    if _cat:
+        return _cat
 
     # 4c. Assisted FAQ matching (stage 2): natural or misspelled
     # phrasings the strict matchers missed. Runs after the official
