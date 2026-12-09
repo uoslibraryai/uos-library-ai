@@ -143,6 +143,19 @@ def _ranked(term, column_norm, extra_where=""):
     return rows, total
 
 
+def search_isbn(isbn):
+    """Exact ISBN match (hyphens/spaces ignored on both sides).
+    Used by the Book Scanner when a cover/back shows an ISBN.
+    Returns every matching record."""
+    digits = "".join(ch for ch in (isbn or "") if ch.isalnum())
+    if len(digits) < 10:
+        return []
+    return _rows(
+        "SELECT * FROM library_items WHERE "
+        "REPLACE(REPLACE(isbn, '-', ''), ' ', '') = ? ORDER BY row_id",
+        (digits,))
+
+
 def search_title(term):
     """Full/partial title search. Returns (rows, total_matches)."""
     return _ranked(term, "title_norm")

@@ -2784,6 +2784,7 @@ UI_TEXT = {
         "official_h": "Official Library Information",
         "try": "Try asking:",
         "home": "Home", "new_chat": "New Chat", "history": "Chat History",
+        "scanner": "Book Scanner",
         "sec_main": "Main Navigation", "sec_discovery": "Library Discovery",
         "sec_prefs": "Preferences",
         "categories": "Library Categories", "quick": "Quick Access",
@@ -2823,6 +2824,7 @@ UI_TEXT = {
         "official_h": "Official Library Information",
         "try": "Yeh pooch kar dekhein:",
         "home": "Home", "new_chat": "New Chat", "history": "Chat History",
+        "scanner": "Book Scanner",
         "sec_main": "Bunyadi Menu", "sec_discovery": "Library ke Hisse",
         "sec_prefs": "Tarjeehat",
         "categories": "Library Categories", "quick": "Quick Access",
@@ -3271,6 +3273,9 @@ def _sidebar():
         if st.button(T["history"], key="nav_hist", use_container_width=True):
             st.session_state.show_history = not st.session_state.get("show_history", True)
             st.rerun()
+        if st.button(T["scanner"], key="nav_scanner", use_container_width=True):
+            st.session_state.view = "scanner"
+            st.rerun()
         if st.session_state.get("show_history", True):
             # Search Chats: display-only filter over the history
             # list (matches titles, case-insensitive).
@@ -3362,6 +3367,168 @@ def _sidebar():
             "- [HEC Digital Library \u2014 UOS](https://www.digitallibrary.edu.pk/sargodhauni.html)"
         )
         st.caption(DISCLAIMER)
+
+
+def _scanner_view():
+    """Book Scanner screen (Phase 2): camera capture or image
+    upload -> barcode decode first, then cover OCR, then manual
+    title/author fallback. All matching uses the official
+    catalogue via catalogue_data (read-only). The scanner engine
+    is imported lazily so a missing scanner library can never
+    break the rest of the app."""
+    ru = _lang_idx() == 1
+    st.markdown("## 📷 Book Scanner")
+    st.markdown(
+        "Kitab ke **barcode** ki photo lein ya cover ki image "
+        "upload karein — main official library catalogue mein "
+        "uska record dhoondhunga." if ru else
+        "Take a photo of a book's **barcode** or upload an image "
+        "of its cover — I will look up its record in the official "
+        "library catalogue.")
+    try:
+        import book_scanner
+    except Exception:
+        st.error("Book Scanner is not available in this "
+                 "installation. Please use the chat search instead."
+                 if not ru else
+                 "Book Scanner is installation mein available nahi "
+                 "hai. Baraye meharbani chat search istemal karein.")
+        return
+    if not book_scanner.barcode_available():
+        st.warning("Barcode reading is not available in this "
+                   "installation (scanner library missing). Cover "
+                   "and manual search below still work."
+                   if not ru else
+                   "Is installation mein barcode reading available "
+                   "nahi hai (scanner library missing hai). Cover "
+                   "aur manual search neeche chalegi.")
+    if not book_scanner.ocr_available():
+        st.info("Cover text reading (OCR) is not available in "
+                "this installation, so only barcodes can be "
+                "scanned. You can still search by title or author "
+                "below." if not ru else
+                "Is installation mein cover text reading (OCR) "
+                "available nahi hai, is liye sirf barcode scan "
+                "hoga. Neeche title ya author se search kar sakte "
+                "hain.")
+
+    key = st.session_state.get("scan_key", 0)
+    c_cam, c_up = st.columns(2)
+    with c_cam:
+        cam = st.camera_input(
+            "Open Camera" if not ru else "Camera Kholein",
+            key=f"scan_cam_{key}")
+    with c_up:
+        up = st.file_uploader(
+            "Upload Book Image" if not ru else "Kitab ki Image Upload Karein",
+            type=["jpg", "jpeg", "png", "webp"], key=f"scan_up_{key}")
+    image_file = cam if cam is not None else up
+    if image_file is not None:
+        st.image(image_file, width=320)
+        if st.button("🔍 Scan Book" if not ru else "🔍 Kitab Scan Karein",
+                     type="primary", key="scan_go"):
+            with st.spinner("Scanning…" if not ru else "Scan ho raha hai…"):
+                st.session_state.scan_result = book_scanner.scan_image(
+                    image_file.getvalue())
+    if st.button("Clear Image / Scan Again" if not ru
+                 else "Image Saaf Karein / Dobara Scan", key="scan_clear"):
+        st.session_state.scan_key = key + 1
+        st.session_state.scan_result = None
+        st.rerun()
+
+    res = st.session_state.get("scan_result")
+    if res:
+        st.divider()
+        if res["status"] == "invalid":
+            st.error(res["error"])
+        elif res["status"] in ("barcode", "isbn"):
+            recs = res["barcode_records"] or res["isbn_records"]
+            code = res["barcodes"][0]["text"] if res["barcodes"] else ""
+            st.success(
+                (f"Barcode {code} ka record mil gaya:" if ru else
+                 f"Record found for barcode {code}:")
+                if res["status"] == "barcode" else
+                ("Cover par mile ISBN se record mil gaya:" if ru else
+                 "Record found from the ISBN on the cover:"))
+            st.markdown(catalogue_data.format_records(recs, ru))
+        elif res["status"] == "cover":
+            if res["barcodes"]:
+                st.info(
+                    f"Barcode {res['barcodes'][0]['text']} parha "
+                    "gaya, lekin is barcode ka record provided "
+                    "catalogue mein nahi hai. Cover se yeh mumkinah "
+                    "matches mile hain:" if ru else
+                    f"Barcode {res['barcodes'][0]['text']} was read, "
+                    "but no record with this barcode exists in the "
+                    "provided catalogue. Possible matches from the "
+                    "cover are shown below:")
+            st.warning(
+                "Possible matches — please confirm your book "
+                "(cover reading is not always exact):"
+                if not ru else
+                "Mumkinah matches — apni kitab confirm kar lein "
+                "(cover reading hamesha exact nahi hoti):")
+            for i, cand in enumerate(res["candidates"], 1):
+                with st.expander(
+                        f"{i}. {(cand.get('title') or '').strip()} "
+                        f"({cand.get('_signal', '')})"):
+                    st.markdown(catalogue_data.format_record(cand, ru))
+        else:  # unknown
+            if res["barcodes"]:
+                st.info(
+                    f"Barcode {res['barcodes'][0]['text']} parha "
+                    "gaya, lekin is barcode ka record provided "
+                    "catalogue mein nahi hai." if ru else
+                    f"Barcode {res['barcodes'][0]['text']} was read, "
+                    "but no record with this barcode exists in the "
+                    "provided catalogue.")
+            st.warning(
+                "We could not confidently identify this book. "
+                "Please try another image or enter the title "
+                "manually." if not ru else
+                "Is kitab ko confidently pehchana nahi ja saka. "
+                "Koi aur image try karein ya neeche title likh kar "
+                "search karein.")
+            if res.get("ocr_text", "").strip():
+                with st.expander("Text read from the image"
+                                 if not ru else
+                                 "Image se parha gaya text"):
+                    st.text(res["ocr_text"][:1500])
+
+    # --- Manual fallback: title / author search ---
+    st.divider()
+    st.markdown("### " + ("Manual Search" if not ru
+                          else "Manual Search (Title / Author)"))
+    m_title = st.text_input("Book Title" if not ru else "Kitab ka Title",
+                            key="scan_m_title")
+    m_author = st.text_input("Author" if not ru else "Author (Musannif)",
+                             key="scan_m_author")
+    if st.button("Search" if not ru else "Search Karein",
+                 key="scan_m_go"):
+        if m_title.strip():
+            rows, total = catalogue_data.search_title(m_title.strip())
+            if rows:
+                st.markdown(catalogue_data.format_list(
+                    rows, total, "title", m_title.strip(), ru))
+            else:
+                st.info("No book with this title was found in the "
+                        "provided catalogue." if not ru else
+                        "Is title ki kitab provided catalogue mein "
+                        "nahi mili.")
+        elif m_author.strip():
+            rows, total = catalogue_data.search_author(m_author.strip())
+            if rows:
+                st.markdown(catalogue_data.format_list(
+                    rows, total, "author", m_author.strip(), ru))
+            else:
+                st.info("No book by this author was found in the "
+                        "provided catalogue." if not ru else
+                        "Is author ki kitab provided catalogue mein "
+                        "nahi mili.")
+        else:
+            st.info("Please enter a title or an author name."
+                    if not ru else
+                    "Title ya author ka naam likhein.")
 
 
 def _dashboard():
@@ -3490,10 +3657,12 @@ def main():
         if st.button(T["clear"], key="top_clear", use_container_width=True):
             _clear()
 
-    # --- Dashboard (home) or conversation ---
+    # --- Dashboard (home), Book Scanner, or conversation ---
     messages = st.session_state.messages
     if st.session_state.view == "home":
         _dashboard()
+    elif st.session_state.view == "scanner":
+        _scanner_view()
     else:
         # Marker enabling the centered ChatGPT-style layout CSS.
         st.markdown('<div class="uos-chatview"></div>',
